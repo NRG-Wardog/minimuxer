@@ -73,6 +73,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         var mountTask: Task<Bool, Error>? = nil
         var lastDocsPath: String? = nil
         var preferredProtocol: PairingProtocol? = nil
+        var localVPNOnDemandProbeAttempted = false
         
         func with<T>(_ body: (isolated State) throws -> T) rethrows -> T {
             try body(self)
@@ -124,6 +125,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
 
     func beginTransportBatch() async {
         await deviceProvider.beginTransportBatch()
+        await state.with { $0.localVPNOnDemandProbeAttempted = false }
         await configureRefreshTransport()
     }
 
@@ -203,6 +205,30 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             // may produce noVPN. Configuration, pairing and backend failures
             // retain invalidVPN and cannot authorize automatic activation.
             if decision.unavailableCause == .missingRequiredVPNInterface {
+                if owned, transientAllowed,
+                   let configuration,
+                   !configuration.overridePeer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let shouldProbe = await state.with { state -> Bool in
+                        guard !state.localVPNOnDemandProbeAttempted else { return false }
+                        state.localVPNOnDemandProbeAttempted = true
+                        return true
+                    }
+                    if shouldProbe {
+                        guard deviceProvider.hasActiveOwnedBatch, !Task.isCancelled,
+                              await network.connectionManager.configurationIdentity() == configuration else {
+                            return .init(result: .success(false))
+                        }
+                        let scanCompleted = await network.refreshEndpointValidated()
+                        guard deviceProvider.hasActiveOwnedBatch, !Task.isCancelled,
+                              await network.connectionManager.configurationIdentity() == configuration else {
+                            return .init(result: .success(false))
+                        }
+                        if let failure = await localObservationFailure() {
+                            return .init(result: .failure(failure))
+                        }
+                        debugLog("[SIDESTORE_COREDEVICE] LOCALVPN_ON_DEMAND_PROBE requested=true configured_peer=true route_scan_completed=\(scanCompleted)")
+                    }
+                }
                 return .init(result: .failure(.noVPN(decision.reason)), transient: transientAllowed ? .vpnInterfacePending : nil)
             }
             return .init(result: .failure(.invalidVPN(decision.reason)))

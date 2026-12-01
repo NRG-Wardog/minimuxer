@@ -68,6 +68,9 @@ class OwnedReadinessTests(unittest.TestCase):
         self.assertIn('return .init(result: .success(true))',gate)
         self.assertIn('await network.refreshEndpointValidated()',s)
         self.assertIn('configurationIdentity() == configuration',s)
+        self.assertIn('localVPNOnDemandProbeAttempted = false',s)
+        manager=(ROOT/'Sources/Services/DeviceConnectionManager.swift').read_text()
+        self.assertIn('isOverridePeerIpReachable = await tcpProbe(overridePeerIp)',manager)
     def test_whole_transaction_and_configuration_fence(self):
         n=(ROOT/'Sources/Services/NetworkObserverService.swift').read_text()
         self.assertIn('await endpointRefresh.run { [self] in await refreshEndpointTransaction() }',n)
