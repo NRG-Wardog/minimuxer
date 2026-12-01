@@ -107,7 +107,7 @@ final class Provider {
 final class Gateway { var hasActiveTransportBatch=true;var requiresUsbmuxd=false }
 final class Proxy {var isListening=true;var attachments=0;func notifyDeviceAttached(tunnelPeerIp:String){attachments+=1};func notifyDeviceDetached(){} }
 struct Info {var name="utunFixture";var interfaceAddresses="fixture";var linkType="fixture";var linkLayerDestinationIP:String?;var destinationIPs:[String]=[];var destinationGatewayIPs:[String]=[]}
-final class Config {var mode=DeviceConnectionMode.localVPN;func getConnectionMode()->DeviceConnectionMode{mode};func getOverrideTunnelPeerIp()->String{""};func getRemoteServerIp()->String{""}}
+final class Config {var mode=DeviceConnectionMode.localVPN;var overridePeer="";func getConnectionMode()->DeviceConnectionMode{mode};func getOverrideTunnelPeerIp()->String{overridePeer};func getRemoteServerIp()->String{""}}
 actor DeviceConnectionManager {
 // CONFIG_IDENTITY
     private var connectionConfigCache:Config?=Config()
@@ -115,6 +115,7 @@ actor DeviceConnectionManager {
     func getPreferredConnectionMode()->DeviceConnectionMode{connectionConfigCache!.mode}
     func refresh() async ->Bool {refreshCount+=1;if let scanGate{await scanGate.wait()};if changeDuringScan{configurationGeneration+=1;changeDuringScan=false};return changed}
     func setMode(_ m:DeviceConnectionMode){connectionConfigCache!.mode=m;configurationGeneration+=1}
+    func setOverridePeer(_ value:String){connectionConfigCache!.overridePeer=value;configurationGeneration+=1}
     func setGate(_ value:Latch?){scanGate=value}
     func bump(){configurationGeneration+=1}
     func staleScan(){changeDuringScan=true}
@@ -146,7 +147,7 @@ final class Network: @unchecked Sendable {
     var fixtureDefaultStarts:Int{monitor.starts}
     func fixtureState() async ->(Bool,UInt64,Bool){await state.with{($0.started,$0.lifecycle,$0.observationTask != nil)}}
 }
-actor State {enum Status {case started,stopped};var status=Status.started;func with<T>(_ block:(isolated State)->T)->T{block(self)}}
+actor State {enum Status {case started,stopped};var status=Status.started;var localVPNOnDemandProbeAttempted=false;func with<T>(_ block:(isolated State)->T)->T{block(self)}}
 final class Core {
     var isPairingFileLoaded=true;let state=State();let gateway=Gateway();let deviceProvider=Provider();var pairingFileType=Pairing.lockdown;let endpoint=Endpoint();lazy var network=Network(endpoint);let proxyServer=Proxy();var activeProtocol="fixture";var decision=Decision();var reachable=true;var udidFailure=false;var fetches=0;var mutateConfigDuringFetch=false;var stopWiFiDuringFetch=false;var duringProbe:(()->Void)?
     func getConnectionMode() async ->DeviceConnectionMode{await network.connectionManager.getPreferredConnectionMode()}
@@ -168,7 +169,10 @@ actor Latch {var open=false;var waiters:[CheckedContinuation<Void,Never>]=[];fun
         let noBatch=Core();noBatch.gateway.hasActiveTransportBatch=false;noBatch.deviceProvider.activeBatches=0;let no=await noBatch.ownedNetworkReadinessProbe(withNetworkCheck:true);expect(!ready(no) && no.transient==nil && noBatch.fetches==0,"no batch cannot initialize")
         let ui=Core();ui.gateway.hasActiveTransportBatch=false;_ = await ui.isReady(withNetworkCheck:true,withDDIMountCheck:false);expect(await ui.network.connectionManager.refreshCount==0 && ui.fetches==0,"UI checks remain noninitializing")
         let wifi=Core();wifi.network.setLocalWiFi(false);expect(await wifi.ownedNetworkReadinessProbe(withNetworkCheck:true).transient == .wifiPending,"typed wifi guard")
-        let vpn=Core();vpn.decision = .init(transport:.unavailable,reason:"synthetic",unavailableCause:.missingRequiredVPNInterface);expect(await vpn.ownedNetworkReadinessProbe(withNetworkCheck:true).transient == .vpnInterfacePending,"typed interface guard")
+        let vpn=Core();vpn.decision = .init(transport:.unavailable,reason:"synthetic",unavailableCause:.missingRequiredVPNInterface);let noTarget = await vpn.ownedNetworkReadinessProbe(withNetworkCheck:true);let noTargetRefreshCount = await vpn.network.connectionManager.refreshCount;expect(noTarget.transient == .vpnInterfacePending && noTargetRefreshCount == 0,"no target means no unsolicited network probe")
+        let onDemand=Core();onDemand.decision = .init(transport:.unavailable,reason:"synthetic",unavailableCause:.missingRequiredVPNInterface);await onDemand.network.connectionManager.setOverridePeer("10.7.0.1");let firstOnDemand = await onDemand.ownedNetworkReadinessProbe(withNetworkCheck:true);let firstOnDemandRefreshCount = await onDemand.network.connectionManager.refreshCount;expect(firstOnDemand.transient == .vpnInterfacePending && !ready(firstOnDemand) && firstOnDemandRefreshCount == 1,"configured peer requests system on-demand activation without admitting refresh")
+        _ = await onDemand.ownedNetworkReadinessProbe(withNetworkCheck:true);let repeatedOnDemandRefreshCount = await onDemand.network.connectionManager.refreshCount;expect(repeatedOnDemandRefreshCount == 1,"only one on-demand network probe per owned batch")
+        onDemand.decision = Decision();expect(ready(await onDemand.ownedNetworkReadinessProbe(withNetworkCheck:true)) && onDemand.fetches == 0,"fresh tunnel observation required after on-demand request")
         let peer=Core();await peer.network.connectionManager.noPeer();expect(await peer.ownedNetworkReadinessProbe(withNetworkCheck:true).transient == .peerAddressPending,"typed endpoint guard")
         await peer.network.connectionManager.readyPeer();expect(ready(await peer.ownedNetworkReadinessProbe(withNetworkCheck:true)) && peer.fetches==0,"late peer fresh probe succeeds without mutation replay")
         let probe=Core();probe.reachable=false;expect(await probe.ownedNetworkReadinessProbe(withNetworkCheck:true).transient == .peerProbePending,"typed probe guard")
